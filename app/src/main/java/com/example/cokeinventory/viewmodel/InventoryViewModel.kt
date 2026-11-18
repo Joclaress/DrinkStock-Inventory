@@ -560,43 +560,40 @@ class InventoryViewModel : ViewModel() {
         newCustomerName: String,
         newPhotoBase64: String?
     ) {
-        val salesRef = getUserSalesRef()
-
-        val updates = mapOf<String, Any?>(
-            "itemName" to newItemName,
-            "quantitySold" to newQuantitySold,
-            "totalRevenue" to newTotalRevenue,
-            "profitMade" to newProfitMade,
-            "employeeName" to newEmployeeName,
-            "customerName" to newCustomerName,
-            "photoBase64" to newPhotoBase64
-        )
-
-        if (salesRef != null && _uiState.value.isFirestoreActive && transactionId.isNotBlank()) {
-            salesRef.document(transactionId).update(updates as Map<String, Any>)
-                .addOnSuccessListener {
-                    _uiState.update { it.copy(message = "Updated sale details!") }
-                }
-        } else {
-            _uiState.update { state ->
-                val updatedSales = state.salesTransactions.map { tx ->
-                    if (tx.id == transactionId) {
-                        tx.copy(
-                            itemName = newItemName,
-                            quantitySold = newQuantitySold,
-                            totalRevenue = newTotalRevenue,
-                            profitMade = newProfitMade,
-                            employeeName = newEmployeeName,
-                            customerName = newCustomerName,
-                            photoBase64 = newPhotoBase64 ?: tx.photoBase64
-                        )
-                    } else tx
-                }
-                state.copy(
-                    salesTransactions = updatedSales,
-                    message = "Updated sale details!"
-                )
+        // 1. Immediately update UI state so sale edit displays instantly
+        _uiState.update { state ->
+            val updatedSales = state.salesTransactions.map { tx ->
+                if (tx.id == transactionId) {
+                    tx.copy(
+                        itemName = newItemName,
+                        quantitySold = newQuantitySold,
+                        totalRevenue = newTotalRevenue,
+                        profitMade = newProfitMade,
+                        employeeName = newEmployeeName,
+                        customerName = newCustomerName,
+                        photoBase64 = newPhotoBase64 ?: tx.photoBase64
+                    )
+                } else tx
             }
+            state.copy(
+                salesTransactions = updatedSales,
+                message = "Updated sale details!"
+            )
+        }
+
+        // 2. Sync updates to Firestore
+        val salesRef = getUserSalesRef()
+        if (salesRef != null && transactionId.isNotBlank()) {
+            val updates = mapOf<String, Any?>(
+                "itemName" to newItemName,
+                "quantitySold" to newQuantitySold,
+                "totalRevenue" to newTotalRevenue,
+                "profitMade" to newProfitMade,
+                "employeeName" to newEmployeeName,
+                "customerName" to newCustomerName,
+                "photoBase64" to newPhotoBase64
+            )
+            salesRef.document(transactionId).update(updates as Map<String, Any>)
         }
     }
 
@@ -604,22 +601,22 @@ class InventoryViewModel : ViewModel() {
         if (quantityToAdd <= 0) return
         val newStock = item.stockQuantity + quantityToAdd
 
-        val collection = getUserInventoryRef()
-        if (collection != null && _uiState.value.isFirestoreActive && item.id.isNotBlank()) {
-            collection.document(item.id).update(
-                "stockQuantity", newStock
-            ).addOnSuccessListener {
-                _uiState.update { it.copy(message = "Added $quantityToAdd stock(s) to ${item.name}") }
+        // 1. Immediately update UI state so restock reflects on screen instantly
+        _uiState.update { state ->
+            val updatedList = state.items.map {
+                if (it.id == item.id || (it.name == item.name && item.id.isBlank())) {
+                    it.copy(stockQuantity = newStock)
+                } else it
             }
-        } else {
-            _uiState.update { state ->
-                val updatedList = state.items.map {
-                    if (it.id == item.id) {
-                        it.copy(stockQuantity = newStock)
-                    } else it
-                }
-                state.copy(items = updatedList, message = "Added $quantityToAdd stock(s) to ${item.name}")
-            }
+            state.copy(items = updatedList, message = "Added $quantityToAdd stock(s) to ${item.name}")
+        }
+
+        // 2. Sync to Firestore across both collections in background
+        val uid = auth?.currentUser?.uid
+        val dbRef = db
+        if (uid != null && dbRef != null && item.id.isNotBlank()) {
+            dbRef.collection("users").document(uid).collection("coke_inventory").document(item.id).update("stockQuantity", newStock)
+            dbRef.collection("users").document(uid).collection("softdrinks_inventory").document(item.id).update("stockQuantity", newStock)
         }
     }
 
