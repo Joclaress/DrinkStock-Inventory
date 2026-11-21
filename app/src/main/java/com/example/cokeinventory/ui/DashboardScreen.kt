@@ -93,6 +93,7 @@ private enum class SalesFilter(val label: String) {
 
 private enum class BottomNavTab(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Default.Home),
+    POS_CASHIER("POS Cashier", Icons.Default.ShoppingCart),
     ADD_STOCK("Add Stock", Icons.Default.AddCircleOutline),
     SALES_REPORT("Sales Report", Icons.Default.BarChart),
     PROFILE("Profile", Icons.Default.Person)
@@ -283,6 +284,12 @@ fun DashboardScreen(
                             }
                         }
                     }
+                }
+                BottomNavTab.POS_CASHIER -> {
+                    PosCashierScreen(
+                        viewModel = viewModel,
+                        uiState = uiState
+                    )
                 }
                 BottomNavTab.SALES_REPORT -> {
                     Box(

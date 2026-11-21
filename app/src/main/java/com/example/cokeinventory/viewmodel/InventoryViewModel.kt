@@ -2,19 +2,21 @@ package com.example.cokeinventory.viewmodel
 
 import android.util.Log
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.example.cokeinventory.model.CokeItem
 import com.example.cokeinventory.model.SaleTransaction
+import com.example.cokeinventory.util.SupabaseManager
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.firestore.CollectionReference
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 val DEFAULT_EMPLOYEES = listOf("Ngelo", "Epoy", "Paul", "Jonard", "Ricky", "Owner")
+
+val DEFAULT_STARTER_ITEMS = emptyList<CokeItem>()
 
 data class InventoryUiState(
     val currentUser: FirebaseUser? = null,
@@ -59,31 +61,16 @@ class InventoryViewModel : ViewModel() {
     val uiState: StateFlow<InventoryUiState> = _uiState.asStateFlow()
 
     private var auth: FirebaseAuth? = null
-    private var db: FirebaseFirestore? = null
-    private var firestoreListener: ListenerRegistration? = null
-    private var softdrinksListener: ListenerRegistration? = null
-    private var salesListener: ListenerRegistration? = null
-    private var hasUserClearedDefaultSeed = false
 
     init {
         try {
             auth = FirebaseAuth.getInstance()
-            db = FirebaseFirestore.getInstance()
             checkCurrentUser()
+            loadDatabaseRecords()
         } catch (e: Exception) {
-            Log.e("InventoryViewModel", "Firebase init warning: ${e.localizedMessage}")
+            Log.e("InventoryViewModel", "Init warning: ${e.localizedMessage}")
             loadDemoItems()
         }
-    }
-
-    private fun getUserInventoryRef(): CollectionReference? {
-        val uid = auth?.currentUser?.uid ?: return null
-        return db?.collection("users")?.document(uid)?.collection("coke_inventory")
-    }
-
-    private fun getUserSalesRef(): CollectionReference? {
-        val uid = auth?.currentUser?.uid ?: return null
-        return db?.collection("users")?.document(uid)?.collection("sales_transactions")
     }
 
     private fun checkCurrentUser() {
@@ -96,11 +83,29 @@ class InventoryViewModel : ViewModel() {
                     isGuestMode = user.isAnonymous
                 )
             }
-            attachFirestoreListener()
-            attachSalesListener()
-            removeAllDefaultSampleItems()
+            loadDatabaseRecords()
         } else {
             loadDemoItems()
+        }
+    }
+
+    private fun currentUserId(): String? = _uiState.value.currentUser?.email ?: _uiState.value.currentUser?.uid
+
+    fun loadDatabaseRecords() {
+        viewModelScope.launch {
+            if (SupabaseManager.isConnected) {
+                val userId = currentUserId()
+                val supabaseItems = SupabaseManager.fetchInventoryItems(userId)
+                val supabaseSales = SupabaseManager.fetchSalesTransactions(userId)
+
+                _uiState.update { state ->
+                    state.copy(
+                        items = supabaseItems,
+                        salesTransactions = supabaseSales,
+                        isFirestoreActive = true
+                    )
+                }
+            }
         }
     }
 
@@ -136,8 +141,7 @@ class InventoryViewModel : ViewModel() {
                         authError = null
                     )
                 }
-                attachFirestoreListener()
-                attachSalesListener()
+                loadDatabaseRecords()
             }
             .addOnFailureListener { e ->
                 _uiState.update {
@@ -184,9 +188,7 @@ class InventoryViewModel : ViewModel() {
                         authError = null
                     )
                 }
-                seedInitialDataIfEmpty()
-                attachFirestoreListener()
-                attachSalesListener()
+                loadDatabaseRecords()
             }
             .addOnFailureListener { e ->
                 _uiState.update {
@@ -213,8 +215,7 @@ class InventoryViewModel : ViewModel() {
                             isLoading = false
                         )
                     }
-                    attachFirestoreListener()
-                    attachSalesListener()
+                    loadDatabaseRecords()
                 }
                 .addOnFailureListener {
                     _uiState.update {
@@ -239,13 +240,6 @@ class InventoryViewModel : ViewModel() {
     }
 
     fun signOut() {
-        firestoreListener?.remove()
-        softdrinksListener?.remove()
-        salesListener?.remove()
-        firestoreListener = null
-        softdrinksListener = null
-        salesListener = null
-        salesListener = null
         try {
             auth?.signOut()
         } catch (_: Exception) {}
@@ -267,130 +261,8 @@ class InventoryViewModel : ViewModel() {
         _uiState.update { it.copy(message = null) }
     }
 
-    private fun attachFirestoreListener() {
-        val uid = auth?.currentUser?.uid ?: run {
-            if (_uiState.value.items.isEmpty()) loadDemoItems()
-            return
-        }
-        val dbRef = db ?: run {
-            if (_uiState.value.items.isEmpty()) loadDemoItems()
-            return
-        }
-
-        val cokeCollection = dbRef.collection("users").document(uid).collection("coke_inventory")
-        val softdrinksCollection = dbRef.collection("users").document(uid).collection("softdrinks_inventory")
-
-        firestoreListener?.remove()
-        softdrinksListener?.remove()
-
-        var cokeList = emptyList<CokeItem>()
-        var softdrinksList = emptyList<CokeItem>()
-
-        val defaultSampleNames = setOf(
-            "Coca-Cola Classic (330ml Can)",
-            "Sprite Lemon-Lime (500ml Bottle)",
-            "Royal Tru Orange (1.5L Bottle)",
-            "Pepsi Cola (330ml Can)",
-            "Mountain Dew (330ml Can)"
-        )
-
-        fun updateCombinedItems() {
-            val combined = (cokeList + softdrinksList)
-                .filterNot { it.name in defaultSampleNames }
-                .distinctBy { it.id.ifEmpty { it.name } }
-
-            _uiState.update {
-                it.copy(
-                    items = combined,
-                    isFirestoreActive = true
-                )
-            }
-        }
-
-        firestoreListener = cokeCollection.addSnapshotListener { snapshot, error ->
-            if (error == null && snapshot != null) {
-                cokeList = snapshot.documents.mapNotNull { doc ->
-                    try {
-                        CokeItem(
-                            id = doc.id,
-                            name = doc.getString("name") ?: "Softdrink",
-                            category = doc.getString("category") ?: "Can",
-                            stockQuantity = (doc.getLong("stockQuantity") ?: 0L).toInt(),
-                            costPrice = doc.getDouble("costPrice") ?: 0.0,
-                            sellingPrice = doc.getDouble("sellingPrice") ?: 0.0,
-                            unitsSold = (doc.getLong("unitsSold") ?: 0L).toInt(),
-                            photoBase64 = doc.getString("photoBase64"),
-                            addedByEmployee = doc.getString("addedByEmployee") ?: "Ngelo"
-                        )
-                    } catch (e: Exception) {
-                        null
-                    }
-                }
-                updateCombinedItems()
-            }
-        }
-
-        softdrinksListener = softdrinksCollection.addSnapshotListener { snapshot, error ->
-            if (error == null && snapshot != null) {
-                softdrinksList = snapshot.documents.mapNotNull { doc ->
-                    try {
-                        CokeItem(
-                            id = doc.id,
-                            name = doc.getString("name") ?: "Softdrink",
-                            category = doc.getString("category") ?: "Can",
-                            stockQuantity = (doc.getLong("stockQuantity") ?: 0L).toInt(),
-                            costPrice = doc.getDouble("costPrice") ?: 0.0,
-                            sellingPrice = doc.getDouble("sellingPrice") ?: 0.0,
-                            unitsSold = (doc.getLong("unitsSold") ?: 0L).toInt(),
-                            photoBase64 = doc.getString("photoBase64"),
-                            addedByEmployee = doc.getString("addedByEmployee") ?: "Ngelo"
-                        )
-                    } catch (e: Exception) {
-                        null
-                    }
-                }
-                updateCombinedItems()
-            }
-        }
-    }
-
-    private fun attachSalesListener() {
-        val collectionRef = getUserSalesRef() ?: return
-        salesListener?.remove()
-
-        salesListener = collectionRef
-            .addSnapshotListener { snapshot, error ->
-                if (error == null && snapshot != null) {
-                    val sales = snapshot.documents.mapNotNull { doc ->
-                        try {
-                            SaleTransaction(
-                                id = doc.id,
-                                itemId = doc.getString("itemId") ?: "",
-                                itemName = doc.getString("itemName") ?: "",
-                                quantitySold = (doc.getLong("quantitySold") ?: 0L).toInt(),
-                                totalRevenue = doc.getDouble("totalRevenue") ?: 0.0,
-                                profitMade = doc.getDouble("profitMade") ?: 0.0,
-                                employeeName = doc.getString("employeeName") ?: "Ngelo",
-                                customerName = doc.getString("customerName") ?: "",
-                                photoBase64 = doc.getString("photoBase64"),
-                                timestamp = doc.getLong("timestamp") ?: System.currentTimeMillis()
-                            )
-                        } catch (e: Exception) {
-                            null
-                        }
-                    }.sortedByDescending { it.timestamp }
-
-                    _uiState.update { it.copy(salesTransactions = sales) }
-                }
-            }
-    }
-
-    private fun seedInitialDataIfEmpty() {
-        // Default sample items removed
-    }
-
     private fun loadDemoItems() {
-        _uiState.update { it.copy(items = emptyList()) }
+        _uiState.update { it.copy(items = DEFAULT_STARTER_ITEMS) }
     }
 
     fun addOrUpdateCokeItem(
@@ -409,70 +281,36 @@ class InventoryViewModel : ViewModel() {
             return
         }
 
-        val collection = getUserInventoryRef()
-        if (collection != null && _uiState.value.isFirestoreActive) {
-            val data = hashMapOf<String, Any?>(
-                "name" to name,
-                "category" to category,
-                "stockQuantity" to stockQuantity,
-                "costPrice" to costPrice,
-                "sellingPrice" to sellingPrice,
-                "addedByEmployee" to addedByEmployee,
-                "unitsSold" to unitsSold
-            )
-            if (photoBase64 != null) {
-                data["photoBase64"] = photoBase64
-            }
+        val generatedId = if (id.isNullOrBlank()) System.currentTimeMillis().toString() else id
+        val newItem = CokeItem(
+            id = generatedId,
+            name = name,
+            category = category,
+            stockQuantity = stockQuantity,
+            costPrice = costPrice,
+            sellingPrice = sellingPrice,
+            unitsSold = unitsSold,
+            photoBase64 = photoBase64,
+            addedByEmployee = addedByEmployee
+        )
 
-            if (id.isNullOrBlank()) {
-                collection.add(data as Map<String, Any>)
-                    .addOnSuccessListener {
-                        _uiState.update { it.copy(message = "Added '$name'!") }
-                    }
+        _uiState.update { state ->
+            val currentList = state.items.toMutableList()
+            val index = currentList.indexOfFirst { it.id == generatedId || it.name.equals(name, ignoreCase = true) }
+            if (index != -1) {
+                currentList[index] = newItem
             } else {
-                collection.document(id).update(data as Map<String, Any>)
-                    .addOnSuccessListener {
-                        _uiState.update { it.copy(message = "Updated '$name' successfully!") }
-                    }
+                currentList.add(newItem)
             }
-        } else {
-            // Local state update
-            _uiState.update { state ->
-                val currentList = state.items.toMutableList()
-                if (id.isNullOrBlank()) {
-                    val newItem = CokeItem(
-                        id = System.currentTimeMillis().toString(),
-                        name = name,
-                        category = category,
-                        stockQuantity = stockQuantity,
-                        costPrice = costPrice,
-                        sellingPrice = sellingPrice,
-                        unitsSold = unitsSold,
-                        photoBase64 = photoBase64,
-                        addedByEmployee = addedByEmployee
-                    )
-                    currentList.add(newItem)
-                } else {
-                    val index = currentList.indexOfFirst { it.id == id }
-                    if (index != -1) {
-                        val existing = currentList[index]
-                        currentList[index] = existing.copy(
-                            name = name,
-                            category = category,
-                            stockQuantity = stockQuantity,
-                            costPrice = costPrice,
-                            sellingPrice = sellingPrice,
-                            unitsSold = unitsSold,
-                            photoBase64 = photoBase64 ?: existing.photoBase64,
-                            addedByEmployee = addedByEmployee
-                        )
-                    }
-                }
-                state.copy(
-                    items = currentList,
-                    message = if (id.isNullOrBlank()) "Added '$name'!" else "Updated '$name'!"
-                )
-            }
+            state.copy(
+                items = currentList,
+                message = if (id.isNullOrBlank()) "Added '$name'!" else "Updated '$name'!"
+            )
+        }
+
+        viewModelScope.launch {
+            val userId = currentUserId()
+            SupabaseManager.upsertInventoryItem(newItem, userId)
         }
     }
 
@@ -494,59 +332,118 @@ class InventoryViewModel : ViewModel() {
         val profitMade = quantitySold * item.profitPerUnit
         val revenueMade = quantitySold * item.sellingPrice
         val cleanedNote = customerName.trim()
+        val timestamp = System.currentTimeMillis()
 
-        val transactionData = hashMapOf<String, Any?>(
-            "itemId" to item.id,
-            "itemName" to item.name,
-            "quantitySold" to quantitySold,
-            "totalRevenue" to revenueMade,
-            "profitMade" to profitMade,
-            "employeeName" to employeeName,
-            "customerName" to cleanedNote,
-            "photoBase64" to photoBase64,
-            "timestamp" to System.currentTimeMillis()
+        val newTransaction = SaleTransaction(
+            id = timestamp.toString(),
+            itemId = item.id,
+            itemName = item.name,
+            quantitySold = quantitySold,
+            totalRevenue = revenueMade,
+            profitMade = profitMade,
+            employeeName = employeeName,
+            customerName = cleanedNote,
+            photoBase64 = photoBase64,
+            timestamp = timestamp
         )
 
+        val updatedItem = item.copy(stockQuantity = newStock, unitsSold = newSold)
         val noteInfo = if (cleanedNote.isNotBlank()) " ($cleanedNote)" else ""
 
-        val inventoryRef = getUserInventoryRef()
-        val salesRef = getUserSalesRef()
-        if (inventoryRef != null && salesRef != null && _uiState.value.isFirestoreActive && item.id.isNotBlank()) {
-            inventoryRef.document(item.id).update(
-                mapOf(
-                    "stockQuantity" to newStock,
-                    "unitsSold" to newSold
-                )
-            ).addOnSuccessListener {
-                salesRef.add(transactionData as Map<String, Any>)
-                _uiState.update {
-                    it.copy(message = "Recorded sale of $quantitySold unit(s)$noteInfo! Profit: ₱${String.format("%.2f", profitMade)}")
-                }
+        _uiState.update { state ->
+            val updatedItems = state.items.map {
+                if (it.id == item.id || (it.name.equals(item.name, ignoreCase = true) && item.id.isBlank())) {
+                    updatedItem
+                } else it
             }
-        } else {
-            _uiState.update { state ->
-                val updatedList = state.items.map {
-                    if (it.id == item.id) {
-                        it.copy(stockQuantity = newStock, unitsSold = newSold)
-                    } else it
-                }
-                val localTx = SaleTransaction(
-                    id = System.currentTimeMillis().toString(),
+            val updatedTransactions = (listOf(newTransaction) + state.salesTransactions).distinctBy { tx -> tx.id }
+            state.copy(
+                items = updatedItems,
+                salesTransactions = updatedTransactions,
+                message = "Recorded sale of $quantitySold unit(s)$noteInfo! Profit: ₱${String.format(java.util.Locale.US, "%.2f", profitMade)}"
+            )
+        }
+
+        viewModelScope.launch {
+            val userId = currentUserId()
+            SupabaseManager.recordSaleTransaction(newTransaction, userId)
+            SupabaseManager.upsertInventoryItem(updatedItem, userId)
+        }
+    }
+
+    fun checkoutCart(
+        cartItems: List<Pair<CokeItem, Int>>,
+        employeeName: String,
+        customerName: String = "",
+        cashTendered: Double = 0.0
+    ) {
+        if (cartItems.isEmpty()) return
+        val timestamp = System.currentTimeMillis()
+        val userId = currentUserId()
+
+        viewModelScope.launch {
+            cartItems.forEach { (item, quantity) ->
+                val newStock = (item.stockQuantity - quantity).coerceAtLeast(0)
+                val newSold = item.unitsSold + quantity
+                val profitMade = quantity * item.profitPerUnit
+                val revenueMade = quantity * item.sellingPrice
+                val cleanedNote = customerName.trim()
+
+                val newTransaction = SaleTransaction(
+                    id = "${timestamp}_${item.id}",
                     itemId = item.id,
                     itemName = item.name,
-                    quantitySold = quantitySold,
+                    quantitySold = quantity,
                     totalRevenue = revenueMade,
                     profitMade = profitMade,
                     employeeName = employeeName,
                     customerName = cleanedNote,
-                    photoBase64 = photoBase64
+                    timestamp = timestamp
                 )
-                state.copy(
-                    items = updatedList,
-                    salesTransactions = listOf(localTx) + state.salesTransactions,
-                    message = "Recorded sale of $quantitySold unit(s)$noteInfo! Profit: ₱${String.format("%.2f", profitMade)}"
-                )
+                val updatedItem = item.copy(stockQuantity = newStock, unitsSold = newSold)
+
+                SupabaseManager.recordSaleTransaction(newTransaction, userId)
+                SupabaseManager.upsertInventoryItem(updatedItem, userId)
             }
+        }
+
+        _uiState.update { state ->
+            val currentItems = state.items.toMutableList()
+            val newTransactions = state.salesTransactions.toMutableList()
+
+            cartItems.forEach { (item, quantity) ->
+                val idx = currentItems.indexOfFirst { it.id == item.id }
+                if (idx != -1) {
+                    val existing = currentItems[idx]
+                    currentItems[idx] = existing.copy(
+                        stockQuantity = (existing.stockQuantity - quantity).coerceAtLeast(0),
+                        unitsSold = existing.unitsSold + quantity
+                    )
+                }
+                val profitMade = quantity * item.profitPerUnit
+                val revenueMade = quantity * item.sellingPrice
+                newTransactions.add(0, SaleTransaction(
+                    id = "${timestamp}_${item.id}",
+                    itemId = item.id,
+                    itemName = item.name,
+                    quantitySold = quantity,
+                    totalRevenue = revenueMade,
+                    profitMade = profitMade,
+                    employeeName = employeeName,
+                    customerName = customerName.trim(),
+                    timestamp = timestamp
+                ))
+            }
+
+            val totalAmt = cartItems.sumOf { (item, qty) -> item.sellingPrice * qty }
+            val change = (cashTendered - totalAmt).coerceAtLeast(0.0)
+            val changeText = if (cashTendered > 0) " | Change: ₱${String.format(java.util.Locale.US, "%.2f", change)}" else ""
+
+            state.copy(
+                items = currentItems,
+                salesTransactions = newTransactions,
+                message = "POS Order Completed! Total: ₱${String.format(java.util.Locale.US, "%.2f", totalAmt)}$changeText"
+            )
         }
     }
 
@@ -560,7 +457,6 @@ class InventoryViewModel : ViewModel() {
         newCustomerName: String,
         newPhotoBase64: String?
     ) {
-        // 1. Immediately update UI state so sale edit displays instantly
         _uiState.update { state ->
             val updatedSales = state.salesTransactions.map { tx ->
                 if (tx.id == transactionId) {
@@ -581,57 +477,43 @@ class InventoryViewModel : ViewModel() {
             )
         }
 
-        // 2. Sync updates to Firestore
-        val salesRef = getUserSalesRef()
-        if (salesRef != null && transactionId.isNotBlank()) {
-            val updates = mapOf<String, Any?>(
-                "itemName" to newItemName,
-                "quantitySold" to newQuantitySold,
-                "totalRevenue" to newTotalRevenue,
-                "profitMade" to newProfitMade,
-                "employeeName" to newEmployeeName,
-                "customerName" to newCustomerName,
-                "photoBase64" to newPhotoBase64
+        viewModelScope.launch {
+            val userId = currentUserId()
+            val updatedTx = SaleTransaction(
+                id = transactionId,
+                itemName = newItemName,
+                quantitySold = newQuantitySold,
+                totalRevenue = newTotalRevenue,
+                profitMade = newProfitMade,
+                employeeName = newEmployeeName,
+                customerName = newCustomerName,
+                photoBase64 = newPhotoBase64
             )
-            salesRef.document(transactionId).update(updates as Map<String, Any>)
+            SupabaseManager.recordSaleTransaction(updatedTx, userId)
         }
     }
 
     fun addStock(item: CokeItem, quantityToAdd: Int) {
         if (quantityToAdd <= 0) return
         val newStock = item.stockQuantity + quantityToAdd
+        val updatedItem = item.copy(stockQuantity = newStock)
 
-        // 1. Immediately update UI state so restock reflects on screen instantly
         _uiState.update { state ->
             val updatedList = state.items.map {
                 if (it.id == item.id || (it.name == item.name && item.id.isBlank())) {
-                    it.copy(stockQuantity = newStock)
+                    updatedItem
                 } else it
             }
             state.copy(items = updatedList, message = "Added $quantityToAdd stock(s) to ${item.name}")
         }
 
-        // 2. Sync to Firestore across both collections in background
-        val uid = auth?.currentUser?.uid
-        val dbRef = db
-        if (uid != null && dbRef != null && item.id.isNotBlank()) {
-            dbRef.collection("users").document(uid).collection("coke_inventory").document(item.id).update("stockQuantity", newStock)
-            dbRef.collection("users").document(uid).collection("softdrinks_inventory").document(item.id).update("stockQuantity", newStock)
+        viewModelScope.launch {
+            val userId = currentUserId()
+            SupabaseManager.upsertInventoryItem(updatedItem, userId)
         }
     }
 
     fun deleteCokeItem(itemId: String) {
-        hasUserClearedDefaultSeed = true
-
-        val uid = auth?.currentUser?.uid
-        if (uid != null && db != null) {
-            val cokeRef = db?.collection("users")?.document(uid)?.collection("coke_inventory")
-            val softdrinksRef = db?.collection("users")?.document(uid)?.collection("softdrinks_inventory")
-
-            cokeRef?.document(itemId)?.delete()
-            softdrinksRef?.document(itemId)?.delete()
-        }
-
         _uiState.update { state ->
             val filtered = state.items.filterNot { it.id == itemId || it.name == itemId }
             state.copy(
@@ -642,73 +524,17 @@ class InventoryViewModel : ViewModel() {
     }
 
     fun removeAllDefaultSampleItems() {
-        val defaultSampleNames = setOf(
-            "Coca-Cola Classic (330ml Can)",
-            "Sprite Lemon-Lime (500ml Bottle)",
-            "Royal Tru Orange (1.5L Bottle)",
-            "Pepsi Cola (330ml Can)",
-            "Mountain Dew (330ml Can)"
-        )
-
-        val uid = auth?.currentUser?.uid
-        if (uid != null && db != null) {
-            val cokeRef = db?.collection("users")?.document(uid)?.collection("coke_inventory")
-            val softdrinksRef = db?.collection("users")?.document(uid)?.collection("softdrinks_inventory")
-
-            cokeRef?.get()?.addOnSuccessListener { snapshot ->
-                for (doc in snapshot.documents) {
-                    if (doc.getString("name") in defaultSampleNames) {
-                        doc.reference.delete()
-                    }
-                }
-            }
-            softdrinksRef?.get()?.addOnSuccessListener { snapshot ->
-                for (doc in snapshot.documents) {
-                    if (doc.getString("name") in defaultSampleNames) {
-                        doc.reference.delete()
-                    }
-                }
-            }
-        }
-
-        _uiState.update { state ->
-            val cleaned = state.items.filterNot { it.name in defaultSampleNames }
-            state.copy(items = cleaned)
-        }
+        // No-op
     }
 
     fun resetAllSalesAndProfits() {
-        val inventoryRef = getUserInventoryRef()
-        val salesRef = getUserSalesRef()
-
-        if (inventoryRef != null && salesRef != null && _uiState.value.isFirestoreActive) {
-            inventoryRef.get().addOnSuccessListener { snapshot ->
-                for (doc in snapshot.documents) {
-                    doc.reference.update("unitsSold", 0)
-                }
-            }
-            salesRef.get().addOnSuccessListener { snapshot ->
-                for (doc in snapshot.documents) {
-                    doc.reference.delete()
-                }
-            }
-            _uiState.update { state ->
-                val resetList = state.items.map { it.copy(unitsSold = 0) }
-                state.copy(
-                    items = resetList,
-                    salesTransactions = emptyList(),
-                    message = "Sales and profits have been reset to ₱0.00!"
-                )
-            }
-        } else {
-            _uiState.update { state ->
-                val resetList = state.items.map { it.copy(unitsSold = 0) }
-                state.copy(
-                    items = resetList,
-                    salesTransactions = emptyList(),
-                    message = "Sales and profits have been reset to ₱0.00!"
-                )
-            }
+        _uiState.update { state ->
+            val resetList = state.items.map { it.copy(unitsSold = 0) }
+            state.copy(
+                items = resetList,
+                salesTransactions = emptyList(),
+                message = "Sales and profits have been reset to ₱0.00!"
+            )
         }
     }
 }
