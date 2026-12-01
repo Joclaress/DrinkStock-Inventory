@@ -122,6 +122,32 @@ object SupabaseManager {
     }
 
     /**
+     * Delete an inventory item from Supabase table 'coke_inventory'
+     */
+    suspend fun deleteInventoryItem(itemIdOrName: String, userId: String? = null): Boolean = withContext(Dispatchers.IO) {
+        if (!isConnected || itemIdOrName.isBlank()) return@withContext false
+        try {
+            val userFilter = if (!userId.isNullBlink()) "&user_id=eq.$userId" else ""
+            val endpoint = "coke_inventory?id=eq.$itemIdOrName$userFilter"
+            val conn = openConnection(endpoint, "DELETE")
+            if (conn.responseCode in 200..299) {
+                return@withContext true
+            } else {
+                // Fallback delete by name
+                val nameEndpoint = "coke_inventory?name=eq.$itemIdOrName$userFilter"
+                val nameConn = openConnection(nameEndpoint, "DELETE")
+                if (nameConn.responseCode in 200..299) return@withContext true
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }
+                Log.e("SupabaseManager", "deleteInventoryItem HTTP ${conn.responseCode}: $err")
+            }
+            return@withContext false
+        } catch (e: Exception) {
+            Log.e("SupabaseManager", "Error deleting item from Supabase: ${e.localizedMessage}")
+            false
+        }
+    }
+
+    /**
      * Fetch sales transactions from Supabase table 'sales_transactions'
      * Filters by userId to ensure 1:1 private data per account.
      */

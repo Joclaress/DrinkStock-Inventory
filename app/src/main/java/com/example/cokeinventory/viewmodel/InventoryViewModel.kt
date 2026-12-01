@@ -521,6 +521,10 @@ class InventoryViewModel : ViewModel() {
                 message = "Item deleted."
             )
         }
+        viewModelScope.launch {
+            val userId = currentUserId()
+            SupabaseManager.deleteInventoryItem(itemId, userId)
+        }
     }
 
     fun removeAllDefaultSampleItems() {
